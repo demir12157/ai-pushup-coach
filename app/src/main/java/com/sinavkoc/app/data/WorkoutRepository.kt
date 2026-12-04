@@ -5,6 +5,8 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.sinavkoc.app.model.FormIssue
 import com.sinavkoc.app.model.WorkoutSession
+import com.sinavkoc.app.pose.HoldSessionResult
+import com.sinavkoc.app.pose.HoldType
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -37,6 +39,31 @@ class WorkoutRepository(context: Context) {
         return updated
     }
 
+    fun loadHoldSessions(): List<HoldSessionResult> {
+        val raw = prefs.getString("hold_sessions", null) ?: return emptyList()
+        return try {
+            val type = object : TypeToken<List<HoldSessionResult>>() {}.type
+            gson.fromJson(raw, type) ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveHoldSession(session: HoldSessionResult): List<HoldSessionResult> {
+        val updated = listOf(session) + loadHoldSessions()
+        prefs.edit().putString("hold_sessions", gson.toJson(updated)).apply()
+        return updated
+    }
+
+    fun deleteHoldSession(id: String): List<HoldSessionResult> {
+        val updated = loadHoldSessions().filterNot { it.id == id }
+        prefs.edit().putString("hold_sessions", gson.toJson(updated)).apply()
+        return updated
+    }
+
+    fun bestHoldMs(sessions: List<HoldSessionResult>, type: HoldType): Long =
+        sessions.filter { it.holdType == type }.maxOfOrNull { it.bestContinuousHoldMs } ?: 0L
+
     fun loadDailyGoal(): Int = prefs.getInt("daily_goal", 30)
     fun saveDailyGoal(goal: Int) = prefs.edit().putInt("daily_goal", goal).apply()
 
@@ -51,9 +78,15 @@ class WorkoutRepository(context: Context) {
         return sessions.filter { dayFmt.format(Date(it.timestampMs)) == todayKey }.sumOf { it.reps }
     }
 
-    fun calculateStreak(sessions: List<WorkoutSession>): Int {
-        if (sessions.isEmpty()) return 0
-        val days = sessions.map { dayFmt.format(Date(it.timestampMs)) }.toSet()
+    fun calculateStreak(
+        sessions: List<WorkoutSession>,
+        holdSessions: List<HoldSessionResult> = emptyList()
+    ): Int {
+        if (sessions.isEmpty() && holdSessions.isEmpty()) return 0
+        val days = buildSet {
+            sessions.forEach { add(dayFmt.format(Date(it.timestampMs))) }
+            holdSessions.forEach { add(dayFmt.format(Date(it.timestampMs))) }
+        }
         val cal = Calendar.getInstance()
         val todayKey = dayFmt.format(cal.time)
         cal.add(Calendar.DAY_OF_YEAR, -1)
