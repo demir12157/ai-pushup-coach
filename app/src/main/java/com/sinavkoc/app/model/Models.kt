@@ -103,16 +103,23 @@ data class LivePoseState(
     val phase: String = "IDLE",
     val reps: Int = 0,
     val elbowAngle: Int? = null,
+    val leftElbowAngle: Int? = null,
+    val rightElbowAngle: Int? = null,
     val bodyAngle: Int? = null,
     val depthPercent: Float = 0f,
     val severity: FormSeverity = FormSeverity.WARNING,
+    val torsoSeverity: FormSeverity = FormSeverity.GOOD,
+    val armSeverity: FormSeverity = FormSeverity.GOOD,
     val feedbackText: String = "Telefonu önüne veya yanına sabitle ve şınav pozisyonuna geç",
     val currentScore: Int = 100,
     val landmarks: List<PosePoint> = emptyList(),
     val activeSideRight: Boolean = false,
     val isFrontView: Boolean = false,
+    val isPostureReady: Boolean = false,
+    val showIdealPlankLine: Boolean = false,
     val imageWidth: Int = 480,
-    val imageHeight: Int = 640
+    val imageHeight: Int = 640,
+    val fps: Int = 0
 )
 
 object PushupCatalog {
@@ -124,7 +131,7 @@ object PushupCatalog {
             difficulty = "Orta",
             muscles = "Göğüs, Triceps, Ön Omuz",
             description = "Eller omuz genişliğinin hemen dışında, vücut baştan topuğa düz çizgide yapılan temel şınav.",
-            cameraTip = "Telefonu yan profiline, yerden 20-40 cm yükseğe ve tüm vücudun görünecek şekilde yasla.",
+            cameraTip = "Telefonu önüne, 45° çapraza veya yan profiline yasla — kamera açısını otomatik algılar.",
             caloriesPerRep = 0.45f,
             thresholds = VariationThresholds(108f, 145f, 140f),
             checklist = listOf(

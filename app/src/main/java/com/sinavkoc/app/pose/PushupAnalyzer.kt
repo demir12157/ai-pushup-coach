@@ -15,10 +15,19 @@ class PushupAnalyzer(private var variation: PushupVariation) {
     private val repRecords = mutableListOf<RepRecord>()
     private val issueCounts = mutableMapOf<FormIssue, Int>()
 
+    // 1€ (One-Euro) adaptive smoothers for BOTH 2D screen landmarks and 3D world landmarks
+    private val screenSmoother = LandmarkStreamSmoother(33, minCutoff = 1.6f, beta = 12.0f, maxSingleFrameJump = 0.24f)
+    private val worldSmoother = LandmarkStreamSmoother(33, minCutoff = 1.2f, beta = 8.0f, maxSingleFrameJump = 0.45f)
+
     private var smoothedElbow: Float? = null
     private var smoothedBody: Float? = null
-    private var smoothedLandmarks: List<PosePoint> = emptyList()
     private var lastUseRight = false
+    private var lastIsFrontView = false
+    private var viewSwitchVotes = 0
+
+    // Dynamic top-position auto-calibration
+    private var baselineArmDrop = 0f
+    private var baselineTopElbow = 160f
 
     // Stability & persistence trackers
     private var unstableUntilMs = 0L
@@ -33,12 +42,14 @@ class PushupAnalyzer(private var variation: PushupVariation) {
     // Per-rep trackers
     private var repStartMs = 0L
     private var repMinElbow = 180f
+    private var repMaxDepth = 0f
     private var topShoulderY = 0f
     private var maxShoulderY = 0f
     private val repIssues = mutableSetOf<FormIssue>()
     private var repBrokenFormFrames = 0
     private var attemptedDescent = false
     private var lastShallowAlertMs = 0L
+    private var shallowHighlightUntilMs = 0L
     private var rejectedUntilMs = 0L
     private var rejectedFeedback = ""
 
@@ -49,10 +60,15 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         reps = 0
         repRecords.clear()
         issueCounts.clear()
+        screenSmoother.reset()
+        worldSmoother.reset()
         smoothedElbow = null
         smoothedBody = null
-        smoothedLandmarks = emptyList()
         lastUseRight = false
+        lastIsFrontView = false
+        viewSwitchVotes = 0
+        baselineArmDrop = 0f
+        baselineTopElbow = variation.thresholds.upAngle.coerceAtLeast(155f)
         unstableUntilMs = 0L
         downHoldFrames = 0
         upHoldFrames = 0
@@ -63,21 +79,25 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         hipPikeFrames = 0
         repStartMs = 0L
         repMinElbow = 180f
+        repMaxDepth = 0f
         topShoulderY = 0f
         maxShoulderY = 0f
         repIssues.clear()
         repBrokenFormFrames = 0
         attemptedDescent = false
         lastShallowAlertMs = 0L
+        shallowHighlightUntilMs = 0L
         rejectedUntilMs = 0L
         rejectedFeedback = ""
     }
 
     @Synchronized
     fun onCameraFlipped() {
-        smoothedLandmarks = emptyList()
+        screenSmoother.reset()
+        worldSmoother.reset()
         downHoldFrames = 0
         upHoldFrames = 0
+        viewSwitchVotes = 0
     }
 
     @Synchronized
@@ -97,13 +117,19 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         imageHeight: Int = 640,
         isPhoneShaking: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
-        worldLandmarks: List<PosePoint> = emptyList()
+        worldLandmarks: List<PosePoint> = emptyList(),
+        fps: Int = 0
     ): AnalysisOutput {
         val imgW = imageWidth.coerceAtLeast(1)
         val imgH = imageHeight.coerceAtLeast(1)
 
-        // Adaptive velocity-aware smoothing on 2D screen landmarks so skeleton is silky smooth
-        val displayLandmarks = smoothScreenLandmarks(landmarks)
+        // 1€ smooth BOTH 2D screen landmarks and 3D world landmarks
+        val displayLandmarks = screenSmoother.smooth(landmarks, nowMs)
+        val smoothWorld = if (worldLandmarks.size >= 33) {
+            worldSmoother.smooth(worldLandmarks, nowMs)
+        } else {
+            emptyList()
+        }
 
         // 1. Hardware IMU shake detection
         if (isPhoneShaking) {
@@ -121,12 +147,17 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                     bodyAngle = smoothedBody?.roundToInt(),
                     depthPercent = 0f,
                     severity = FormSeverity.WARNING,
+                    torsoSeverity = FormSeverity.WARNING,
+                    armSeverity = FormSeverity.WARNING,
                     feedbackText = "Telefon hareket ediyor! Sabit bir yere yasla",
                     currentScore = getAverageScore(),
                     landmarks = displayLandmarks,
                     activeSideRight = lastUseRight,
+                    isFrontView = lastIsFrontView,
+                    isPostureReady = false,
                     imageWidth = imgW,
-                    imageHeight = imgH
+                    imageHeight = imgH,
+                    fps = fps
                 )
             )
         }
@@ -142,12 +173,17 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                     bodyAngle = smoothedBody?.roundToInt(),
                     depthPercent = 0f,
                     severity = FormSeverity.WARNING,
-                    feedbackText = "Yan profilden tüm vücudun görünecek şekilde kadraja gir",
+                    torsoSeverity = FormSeverity.WARNING,
+                    armSeverity = FormSeverity.WARNING,
+                    feedbackText = "Kameraya önüne veya yanına geç — tüm gövden kadrajda olsun",
                     currentScore = getAverageScore(),
                     landmarks = displayLandmarks,
                     activeSideRight = lastUseRight,
+                    isFrontView = lastIsFrontView,
+                    isPostureReady = false,
                     imageWidth = imgW,
-                    imageHeight = imgH
+                    imageHeight = imgH,
+                    fps = fps
                 )
             )
         }
@@ -157,6 +193,7 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         val leftVis = leftIdx.map { displayLandmarks[it].visibility }.average().toFloat()
         val rightVis = rightIdx.map { displayLandmarks[it].visibility }.average().toFloat()
 
+        // Side selection with hysteresis
         val useRight = if (lastUseRight) {
             rightVis + 0.08f >= leftVis
         } else {
@@ -164,7 +201,7 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         }
         lastUseRight = useRight
 
-        // Auto-detect FRONT/DIAGONAL view vs SIDE profile view
+        // Auto-detect FRONT/DIAGONAL vs SIDE view with hysteresis
         val lShoulder = displayLandmarks[11]
         val rShoulder = displayLandmarks[12]
         val lElbow = displayLandmarks[13]
@@ -183,15 +220,29 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         val shoulderMidY = (lShoulder.y + rShoulder.y) * 0.5f
         val hipMidX = (lHip.x + rHip.x) * 0.5f
         val hipMidY = (lHip.y + rHip.y) * 0.5f
+        val wristMidY = (lWrist.y + rWrist.y) * 0.5f
         val torsoSpanPx = abs(shoulderMidX - hipMidX) * imgW
 
-        val isFrontView = bothArmsVisible && shoulderSpanPx > imgW * 0.14f && shoulderSpanPx > torsoSpanPx * 0.85f
+        val rawFrontView = bothArmsVisible &&
+            shoulderSpanPx > imgW * 0.13f &&
+            shoulderSpanPx > torsoSpanPx * 0.85f
+
+        if (rawFrontView != lastIsFrontView) {
+            viewSwitchVotes += 1
+            if (viewSwitchVotes >= 5) {
+                lastIsFrontView = rawFrontView
+                viewSwitchVotes = 0
+            }
+        } else {
+            viewSwitchVotes = 0
+        }
+        val isFrontView = lastIsFrontView
 
         val chosenIdx = if (useRight) rightIdx else leftIdx
         val avgKeyVis = chosenIdx.map { displayLandmarks[it].visibility }.average().toFloat()
         val minKeyVis = chosenIdx.minOf { displayLandmarks[it].visibility }
 
-        if (!isFrontView && (avgKeyVis < 0.32f || minKeyVis < 0.15f)) {
+        if (!isFrontView && (avgKeyVis < 0.30f || minKeyVis < 0.14f)) {
             lowVisFrames += 1
             if (lowVisFrames >= 5) {
                 downHoldFrames = 0
@@ -201,13 +252,17 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                         phase = phase,
                         reps = reps,
                         severity = FormSeverity.WARNING,
+                        torsoSeverity = FormSeverity.WARNING,
+                        armSeverity = FormSeverity.WARNING,
                         feedbackText = "Tüm vücudun net görünmüyor, kameradan biraz uzaklaş",
                         currentScore = getAverageScore(),
                         landmarks = displayLandmarks,
                         activeSideRight = useRight,
                         isFrontView = false,
+                        isPostureReady = false,
                         imageWidth = imgW,
-                        imageHeight = imgH
+                        imageHeight = imgH,
+                        fps = fps
                     )
                 )
             }
@@ -235,60 +290,73 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         val lowerIdx = if (useKnee) kIdx else aIdx
         val lower = displayLandmarks[lowerIdx]
 
-        // Prefer true 3D World Landmarks; in Front View average BOTH arms for rock-solid accuracy!
-        val hasWorld = worldLandmarks.size >= 29
-        val rawElbow = if (isFrontView) {
-            val leftAng = if (hasWorld) {
-                calcAngle3D(worldLandmarks[11], worldLandmarks[13], worldLandmarks[15])
-            } else {
-                calcAnglePx(lShoulder, lElbow, lWrist, imgW, imgH)
-            }
-            val rightAng = if (hasWorld) {
-                calcAngle3D(worldLandmarks[12], worldLandmarks[14], worldLandmarks[16])
-            } else {
-                calcAnglePx(rShoulder, rElbow, rWrist, imgW, imgH)
-            }
-            (leftAng + rightAng) * 0.5f
-        } else if (hasWorld) {
-            calcAngle3D(worldLandmarks[sIdx], worldLandmarks[eIdx], worldLandmarks[wIdx])
+        // 2. Compute left, right, and active elbow angles (3D world smoothed preferred, 2D pixel fallback)
+        val hasWorld = smoothWorld.size >= 29
+        val leftElbowAng = if (hasWorld) {
+            calcAngle3D(smoothWorld[11], smoothWorld[13], smoothWorld[15])
         } else {
-            calcAnglePx(shoulder, elbow, wrist, imgW, imgH)
+            calcAnglePx(lShoulder, lElbow, lWrist, imgW, imgH)
+        }
+        val rightElbowAng = if (hasWorld) {
+            calcAngle3D(smoothWorld[12], smoothWorld[14], smoothWorld[16])
+        } else {
+            calcAnglePx(rShoulder, rElbow, rWrist, imgW, imgH)
+        }
+
+        val rawElbow = if (isFrontView) {
+            // Weighted average of both arms by visibility
+            val lw = (lElbow.visibility + lWrist.visibility).coerceAtLeast(0.1f)
+            val rw = (rElbow.visibility + rWrist.visibility).coerceAtLeast(0.1f)
+            (leftElbowAng * lw + rightElbowAng * rw) / (lw + rw)
+        } else {
+            if (useRight) rightElbowAng else leftElbowAng
         }
 
         val rawBody = if (hasWorld) {
-            calcAngle3D(worldLandmarks[sIdx], worldLandmarks[hIdx], worldLandmarks[lowerIdx])
+            calcAngle3D(smoothWorld[sIdx], smoothWorld[hIdx], smoothWorld[lowerIdx])
         } else {
             calcAnglePx(shoulder, hip, lower, imgW, imgH)
         }
 
-        val alpha = 0.38f
-        val elbowAngle = smoothedElbow?.let { it * (1f - alpha) + rawElbow * alpha } ?: rawElbow
-        val bodyAngle = smoothedBody?.let { it * (1f - alpha) + rawBody * alpha } ?: rawBody
+        // Light final angle stabilization (One-Euro already smoothed landmarks cleanly!)
+        val angleAlpha = 0.55f
+        val elbowAngle = smoothedElbow?.let { it * (1f - angleAlpha) + rawElbow * angleAlpha } ?: rawElbow
+        val bodyAngle = smoothedBody?.let { it * (1f - angleAlpha) + rawBody * angleAlpha } ?: rawBody
         smoothedElbow = elbowAngle
         smoothedBody = bodyAngle
 
-        // 2. Pushup posture verification (supports BOTH Front/Diagonal View AND Side View!)
+        // 3. Pushup posture verification (supports Front, Diagonal, AND Side profiles)
         val isPushupPosture = if (isFrontView) {
-            val wristMidY = (lWrist.y + rWrist.y) * 0.5f
             val torsoVertPx = abs(hipMidY - shoulderMidY) * imgH
             val handsNotAboveHead = (wristMidY - shoulderMidY) > -0.10f
-            // Standing upright has tall vertical torso (> 1.45x shoulder width); front pushup is foreshortened
-            val notStandingTall = torsoVertPx < shoulderSpanPx * 1.45f || (lHip.visibility < 0.35f && rHip.visibility < 0.35f)
+            val notStandingTall = torsoVertPx < shoulderSpanPx * 1.45f ||
+                (lHip.visibility < 0.35f && rHip.visibility < 0.35f)
             handsNotAboveHead && notStandingTall
         } else {
             val dxPx = abs(shoulder.x - hip.x) * imgW
             val dyPx = abs(shoulder.y - hip.y) * imgH
             val maxVertRatio = when (variation.id) {
                 PushupVariationId.KNEE, PushupVariationId.INCLINE -> 2.6f
-                else -> 1.85f
+                else -> 1.90f
             }
-            val handsNotAboveHead = (wrist.y - shoulder.y) > -0.08f
+            val handsNotAboveHead = (wrist.y - shoulder.y) > -0.09f
             (dxPx > imgW * 0.045f) &&
                 (dyPx / (dxPx + 0.001f) < maxVertRatio) &&
                 handsNotAboveHead
         }
 
         val activeShoulderY = if (isFrontView) shoulderMidY else shoulder.y
+        val activeWristY = if (isFrontView) wristMidY else wrist.y
+        val currentArmDrop = (activeWristY - activeShoulderY).coerceAtLeast(-0.08f)
+
+        // Scale-invariant arm length in normalized Y-equivalent units
+        val armLenNorm = if (isFrontView) {
+            val lLen = distNorm(lShoulder, lElbow, imgW, imgH) + distNorm(lElbow, lWrist, imgW, imgH)
+            val rLen = distNorm(rShoulder, rElbow, imgW, imgH) + distNorm(rElbow, rWrist, imgW, imgH)
+            ((lLen + rLen) * 0.5f).coerceAtLeast(0.08f)
+        } else {
+            (distNorm(shoulder, elbow, imgW, imgH) + distNorm(elbow, wrist, imgW, imgH)).coerceAtLeast(0.08f)
+        }
 
         if (!isPushupPosture) {
             idleResetFrames += 1
@@ -298,6 +366,7 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                 phase = "IDLE"
                 attemptedDescent = false
                 repMinElbow = 180f
+                repMaxDepth = 0f
                 repIssues.clear()
                 repBrokenFormFrames = 0
             }
@@ -306,16 +375,22 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                     phase = phase,
                     reps = reps,
                     elbowAngle = elbowAngle.roundToInt(),
+                    leftElbowAngle = leftElbowAng.roundToInt(),
+                    rightElbowAngle = rightElbowAng.roundToInt(),
                     bodyAngle = bodyAngle.roundToInt(),
                     depthPercent = 0f,
                     severity = FormSeverity.WARNING,
+                    torsoSeverity = FormSeverity.WARNING,
+                    armSeverity = FormSeverity.WARNING,
                     feedbackText = "Şınav pozisyonuna geç (ön veya yan açıdan çalışır)",
                     currentScore = getAverageScore(),
                     landmarks = displayLandmarks,
                     activeSideRight = useRight,
                     isFrontView = isFrontView,
+                    isPostureReady = false,
                     imageWidth = imgW,
-                    imageHeight = imgH
+                    imageHeight = imgH,
+                    fps = fps
                 )
             )
         } else {
@@ -325,14 +400,13 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         val t = variation.thresholds
         val activeIssues = mutableListOf<FormIssue>()
 
-        // 3. Sustained hip sag / hip pike check (only in side view or when hips & legs are clearly visible in 3D)
-        val canCheckBodyLine = !isFrontView || (hasWorld && hip.visibility > 0.55f && lower.visibility > 0.55f)
+        // 4. Sustained hip sag / hip pike detection
+        val canCheckBodyLine = !isFrontView || (hasWorld && hip.visibility > 0.60f && lower.visibility > 0.60f)
         if (canCheckBodyLine && bodyAngle < t.minBodyAngle) {
             val isSag = if (hasWorld) {
-                // In MediaPipe 3D world coords, +y points down toward gravity
-                val wS = worldLandmarks[sIdx]
-                val wH = worldLandmarks[hIdx]
-                val wL = worldLandmarks[lowerIdx]
+                val wS = smoothWorld[sIdx]
+                val wH = smoothWorld[hIdx]
+                val wL = smoothWorld[lowerIdx]
                 val expectedY = (wS.y + wL.y) * 0.5f
                 wH.y > expectedY + 0.03f
             } else {
@@ -345,9 +419,9 @@ class PushupAnalyzer(private var variation: PushupVariation) {
             }
 
             val isPike = if (hasWorld) {
-                val wS = worldLandmarks[sIdx]
-                val wH = worldLandmarks[hIdx]
-                val wL = worldLandmarks[lowerIdx]
+                val wS = smoothWorld[sIdx]
+                val wH = smoothWorld[hIdx]
+                val wL = smoothWorld[lowerIdx]
                 val expectedY = (wS.y + wL.y) * 0.5f
                 wH.y < expectedY - 0.03f
             } else {
@@ -376,15 +450,13 @@ class PushupAnalyzer(private var variation: PushupVariation) {
             hipPikeFrames = 0
         }
 
-        // Head drop (6 consecutive frames)
-        if (ear.visibility > 0.55f) {
+        // Head drop (6 consecutive frames, side view only)
+        if (!isFrontView && ear.visibility > 0.55f) {
             val torsoLenPx = hypot(((shoulder.x - hip.x) * imgW).toDouble(), ((shoulder.y - hip.y) * imgH).toDouble()).toFloat()
             val earDropPx = (ear.y - shoulder.y) * imgH
             if (torsoLenPx > imgW * 0.10f && earDropPx > torsoLenPx * 0.44f) {
                 headDropFrames += 1
-                if (headDropFrames >= 6) {
-                    activeIssues.add(FormIssue.HEAD_DROP)
-                }
+                if (headDropFrames >= 6) activeIssues.add(FormIssue.HEAD_DROP)
             } else {
                 headDropFrames = 0
             }
@@ -392,10 +464,27 @@ class PushupAnalyzer(private var variation: PushupVariation) {
             headDropFrames = 0
         }
 
-        val depthPercent = (((t.upAngle - elbowAngle) / (t.upAngle - t.downAngle)) * 100f).coerceIn(0f, 100f)
+        // 5. Multi-Signal Fused Depth Score (Elbow Flexion + Normalized Vertical Arm Compression)
+        val topElbowRef = baselineTopElbow.coerceIn(t.upAngle, 175f)
+        val elbowSpan = (topElbowRef - t.downAngle).coerceAtLeast(25f)
+        val elbowDepth = ((topElbowRef - elbowAngle) / elbowSpan).coerceIn(0f, 1.25f)
+
+        val verticalDepth = if (baselineArmDrop > 0.045f) {
+            ((baselineArmDrop - currentArmDrop) / (baselineArmDrop * 0.52f)).coerceIn(0f, 1.25f)
+        } else {
+            elbowDepth
+        }
+
+        val fusedDepth = if (isFrontView) {
+            (0.48f * elbowDepth + 0.52f * verticalDepth).coerceIn(0f, 1.2f)
+        } else {
+            (0.68f * elbowDepth + 0.32f * verticalDepth).coerceIn(0f, 1.2f)
+        }
+        val depthPercent = (fusedDepth * 100f).coerceIn(0f, 100f)
 
         if (phase == "UP" || phase == "DOWN") {
             if (elbowAngle < repMinElbow) repMinElbow = elbowAngle
+            if (fusedDepth > repMaxDepth) repMaxDepth = fusedDepth
             if (activeShoulderY > maxShoulderY) maxShoulderY = activeShoulderY
             repIssues.addAll(activeIssues)
             if (FormIssue.HIP_SAG in activeIssues || FormIssue.HIP_PIKE in activeIssues) {
@@ -406,6 +495,7 @@ class PushupAnalyzer(private var variation: PushupVariation) {
         var completedRep: RepRecord? = null
         var voiceCue: String? = null
 
+        // 6. Schmitt-Trigger Hysteresis State Machine
         when (phase) {
             "IDLE" -> {
                 if (elbowAngle >= t.upAngle - 16f) {
@@ -416,8 +506,11 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                         downHoldFrames = 0
                         repStartMs = nowMs
                         repMinElbow = elbowAngle
+                        repMaxDepth = 0f
                         topShoulderY = activeShoulderY
                         maxShoulderY = activeShoulderY
+                        baselineArmDrop = currentArmDrop.coerceAtLeast(0.05f)
+                        baselineTopElbow = elbowAngle.coerceIn(t.upAngle, 172f)
                         repIssues.clear()
                         repBrokenFormFrames = 0
                     }
@@ -426,15 +519,24 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                 }
             }
             "UP" -> {
-                if (elbowAngle >= t.upAngle - 8f && !attemptedDescent) {
-                    topShoulderY = topShoulderY * 0.8f + activeShoulderY * 0.2f
+                if (elbowAngle >= t.upAngle - 6f && !attemptedDescent) {
+                    // Gently auto-calibrate user's natural plank height & lockout angle
+                    topShoulderY = topShoulderY * 0.85f + activeShoulderY * 0.15f
                     maxShoulderY = topShoulderY
+                    if (currentArmDrop > 0.04f) {
+                        baselineArmDrop = baselineArmDrop * 0.85f + currentArmDrop * 0.15f
+                    }
+                    baselineTopElbow = baselineTopElbow * 0.90f + elbowAngle.coerceIn(t.upAngle, 174f) * 0.10f
                 }
-                if (elbowAngle < t.upAngle - 22f && !attemptedDescent) {
+
+                if (fusedDepth >= 0.30f && !attemptedDescent) {
                     attemptedDescent = true
                     repStartMs = nowMs
                 }
-                if (elbowAngle <= t.downAngle) {
+
+                // Enter DOWN when fused depth hits >= 72% AND elbow clearly bent (<= 128°)
+                val hitBottom = (fusedDepth >= 0.72f && elbowAngle <= 128f) || elbowAngle <= t.downAngle
+                if (hitBottom) {
                     downHoldFrames += 1
                     if (downHoldFrames >= 2) {
                         phase = "DOWN"
@@ -443,15 +545,18 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                     }
                 } else {
                     downHoldFrames = 0
+                    // Shallow half-rep coaching
                     if (attemptedDescent &&
-                        repMinElbow < t.upAngle - 25f &&
-                        repMinElbow > t.downAngle + 8f &&
-                        elbowAngle >= t.upAngle - 4f
+                        repMaxDepth in 0.36f..0.70f &&
+                        fusedDepth <= 0.20f &&
+                        elbowAngle >= t.upAngle - 6f
                     ) {
                         attemptedDescent = false
                         repMinElbow = 180f
+                        repMaxDepth = 0f
                         if (nowMs - lastShallowAlertMs > 3000L) {
                             lastShallowAlertMs = nowMs
+                            shallowHighlightUntilMs = nowMs + 1800L
                             issueCounts[FormIssue.SHALLOW_DEPTH] = (issueCounts[FormIssue.SHALLOW_DEPTH] ?: 0) + 1
                             activeIssues.add(FormIssue.SHALLOW_DEPTH)
                             voiceCue = FormIssue.SHALLOW_DEPTH.voiceCue
@@ -460,17 +565,19 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                 }
             }
             "DOWN" -> {
-                if (elbowAngle >= t.upAngle) {
+                val backAtTop = (fusedDepth <= 0.28f && elbowAngle >= t.upAngle - 6f) || elbowAngle >= t.upAngle
+                if (backAtTop) {
                     upHoldFrames += 1
                     if (upHoldFrames >= 2) {
                         val durationMs = if (repStartMs > 0L) nowMs - repStartMs else 1500L
                         val verticalTravel = maxShoulderY - topShoulderY
+                        val minTravel = (armLenNorm * 0.10f).coerceIn(0.02f, 0.045f)
 
                         val formBroken = repBrokenFormFrames >= 6 ||
                             FormIssue.HIP_SAG in activeIssues ||
                             FormIssue.HIP_PIKE in activeIssues
 
-                        if (durationMs >= 500L && verticalTravel >= 0.025f) {
+                        if (durationMs >= 450L && verticalTravel >= minTravel) {
                             if (formBroken) {
                                 val brokenIssue = when {
                                     FormIssue.HIP_SAG in repIssues -> FormIssue.HIP_SAG
@@ -483,7 +590,7 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                                 voiceCue = "Sayılmadı! ${brokenIssue.voiceCue}"
                             } else {
                                 reps += 1
-                                if (durationMs < 800L) {
+                                if (durationMs < 750L) {
                                     repIssues.add(FormIssue.TOO_FAST)
                                 }
 
@@ -513,6 +620,7 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                         downHoldFrames = 0
                         repStartMs = nowMs
                         repMinElbow = 180f
+                        repMaxDepth = 0f
                         topShoulderY = activeShoulderY
                         maxShoulderY = activeShoulderY
                         repIssues.clear()
@@ -523,6 +631,17 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                     upHoldFrames = 0
                 }
             }
+        }
+
+        // Per-segment color severities
+        val torsoSeverity = when {
+            FormIssue.HIP_SAG in activeIssues || FormIssue.HIP_PIKE in activeIssues || nowMs < rejectedUntilMs -> FormSeverity.ERROR
+            FormIssue.HEAD_DROP in activeIssues -> FormSeverity.WARNING
+            else -> FormSeverity.GOOD
+        }
+        val armSeverity = when {
+            FormIssue.SHALLOW_DEPTH in activeIssues || nowMs < shallowHighlightUntilMs -> FormSeverity.WARNING
+            else -> FormSeverity.GOOD
         }
 
         val (severity, feedback) = if (nowMs < rejectedUntilMs) {
@@ -549,46 +668,33 @@ class PushupAnalyzer(private var variation: PushupVariation) {
                 phase = phase,
                 reps = reps,
                 elbowAngle = elbowAngle.roundToInt(),
+                leftElbowAngle = leftElbowAng.roundToInt(),
+                rightElbowAngle = rightElbowAng.roundToInt(),
                 bodyAngle = bodyAngle.roundToInt(),
                 depthPercent = depthPercent,
                 severity = severity,
+                torsoSeverity = torsoSeverity,
+                armSeverity = armSeverity,
                 feedbackText = feedback,
                 currentScore = getAverageScore(),
                 landmarks = displayLandmarks,
                 activeSideRight = useRight,
                 isFrontView = isFrontView,
+                isPostureReady = true,
+                showIdealPlankLine = !isFrontView && torsoSeverity == FormSeverity.ERROR,
                 imageWidth = imgW,
-                imageHeight = imgH
+                imageHeight = imgH,
+                fps = fps
             ),
             repCompleted = completedRep,
             voiceCue = voiceCue
         )
     }
 
-    private fun smoothScreenLandmarks(raw: List<PosePoint>): List<PosePoint> {
-        if (raw.size < 29) {
-            smoothedLandmarks = emptyList()
-            return raw
-        }
-        if (smoothedLandmarks.size != raw.size) {
-            smoothedLandmarks = raw
-            return raw
-        }
-        val next = raw.indices.map { i ->
-            val prev = smoothedLandmarks[i]
-            val curr = raw[i]
-            val dist = hypot((curr.x - prev.x).toDouble(), (curr.y - prev.y).toDouble()).toFloat()
-            // Adaptive alpha: steady when still (0.25), responsive when moving fast (0.60)
-            val a = (0.25f + dist * 6f).coerceIn(0.25f, 0.65f)
-            PosePoint(
-                x = prev.x + (curr.x - prev.x) * a,
-                y = prev.y + (curr.y - prev.y) * a,
-                visibility = prev.visibility * 0.7f + curr.visibility * 0.3f,
-                z = prev.z + (curr.z - prev.z) * a
-            )
-        }
-        smoothedLandmarks = next
-        return next
+    private fun distNorm(a: PosePoint, b: PosePoint, imgW: Int, imgH: Int): Float {
+        val dx = (a.x - b.x) * (imgW.toFloat() / imgH.toFloat())
+        val dy = a.y - b.y
+        return hypot(dx.toDouble(), dy.toDouble()).toFloat()
     }
 
     private fun calcAngle3D(a: PosePoint, b: PosePoint, c: PosePoint): Float {

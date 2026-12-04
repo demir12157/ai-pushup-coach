@@ -8,9 +8,13 @@ import android.hardware.SensorManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Size
+import android.view.Surface
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.animateFloatAsState
@@ -32,7 +36,9 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -51,13 +57,12 @@ import com.sinavkoc.app.ui.theme.*
 import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.roundToInt
-import kotlin.math.sqrt
+import kotlin.math.*
 
-private val LEFT_EDGES = listOf(7 to 11, 11 to 13, 13 to 15, 11 to 23, 23 to 25, 25 to 27)
-private val RIGHT_EDGES = listOf(8 to 12, 12 to 14, 14 to 16, 12 to 24, 24 to 26, 26 to 28)
+private val LEFT_ARM_EDGES = listOf(11 to 13, 13 to 15)
+private val RIGHT_ARM_EDGES = listOf(12 to 14, 14 to 16)
+private val LEFT_TORSO_EDGES = listOf(7 to 11, 11 to 23, 23 to 25, 25 to 27)
+private val RIGHT_TORSO_EDGES = listOf(8 to 12, 12 to 24, 24 to 26, 26 to 28)
 private val BRIDGE_EDGES = listOf(11 to 12, 23 to 24)
 
 @Composable
@@ -82,15 +87,15 @@ fun CameraWorkoutScreen(
     var repPulse by remember { mutableStateOf(false) }
 
     val repScale by animateFloatAsState(
-        targetValue = if (repPulse) 1.24f else 1f,
-        animationSpec = tween(durationMillis = 180),
+        targetValue = if (repPulse) 1.25f else 1f,
+        animationSpec = tween(durationMillis = 170),
         label = "repScale"
     )
 
     LaunchedEffect(liveState.reps) {
         if (liveState.reps > 0) {
             repPulse = true
-            delay(200)
+            delay(190)
             repPulse = false
         }
     }
@@ -98,6 +103,30 @@ fun CameraWorkoutScreen(
     val analyzer = remember(variation.id) { PushupAnalyzer(variation) }
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val isPhoneShakingRef = remember { AtomicBoolean(false) }
+
+    // Pre-allocated native Paints (zero allocation inside Canvas draw loop!)
+    val badgeBgPaint = remember {
+        android.graphics.Paint().apply {
+            color = android.graphics.Color.argb(200, 9, 13, 22)
+            isAntiAlias = true
+        }
+    }
+    val badgeStrokePaint = remember {
+        android.graphics.Paint().apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = 3f
+            isAntiAlias = true
+        }
+    }
+    val badgeTextPaint = remember {
+        android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textSize = 30f
+            isFakeBoldText = true
+            isAntiAlias = true
+        }
+    }
+    val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(18f, 12f), 0f) }
 
     // Hardware IMU listener (gyroscope + accelerometer)
     DisposableEffect(context) {
@@ -142,7 +171,10 @@ fun CameraWorkoutScreen(
     }
 
     LaunchedEffect(Unit) {
-        voiceCoach.speak("${variation.name} başladı. Yan profilden pozisyon al.", priority = true)
+        voiceCoach.speak(
+            "${variation.name} başladı. Telefonu önüne veya yanına sabitleyip pozisyon al.",
+            priority = true
+        )
         while (true) {
             delay(1000)
             elapsedSec += 1
@@ -152,14 +184,15 @@ fun CameraWorkoutScreen(
     val landmarkerHelper = remember(variation.id) {
         PoseLandmarkerHelper(
             context = context,
-            onResult = { points, worldPoints, imgW, imgH ->
+            onResult = { points, worldPoints, imgW, imgH, fps ->
                 val shaking = isPhoneShakingRef.getAndSet(false)
                 val out = analyzer.analyze(
                     landmarks = points,
                     imageWidth = imgW,
                     imageHeight = imgH,
                     isPhoneShaking = shaking,
-                    worldLandmarks = worldPoints
+                    worldLandmarks = worldPoints,
+                    fps = fps
                 )
                 mainHandler.post {
                     liveState = out.state
@@ -194,6 +227,7 @@ fun CameraWorkoutScreen(
         }
     }
 
+    // Bind Preview & ImageAnalysis with IDENTICAL 4:3 AspectRatioStrategy -> Sub-pixel FOV parity!
     LaunchedEffect(isFrontCamera) {
         analyzer.onCameraFlipped()
         errorMsg = null
@@ -201,12 +235,31 @@ fun CameraWorkoutScreen(
         providerFuture.addListener({
             try {
                 val cameraProvider = providerFuture.get()
-                val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-                @Suppress("DEPRECATION")
+                val displayRotation = previewView.display?.rotation ?: Surface.ROTATION_0
+
+                val previewSelector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .build()
+
+                val analysisSelector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(480, 640),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    )
+                    .build()
+
+                val preview = Preview.Builder()
+                    .setResolutionSelector(previewSelector)
+                    .setTargetRotation(displayRotation)
+                    .build()
+                    .also { it.surfaceProvider = previewView.surfaceProvider }
+
                 val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(480, 640))
+                    .setResolutionSelector(analysisSelector)
+                    .setTargetRotation(displayRotation)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
@@ -235,6 +288,18 @@ fun CameraWorkoutScreen(
         FormSeverity.WARNING -> Amber
         FormSeverity.ERROR -> CoralRed
     }
+    val torsoColor = when {
+        !liveState.isPostureReady -> Amber
+        liveState.torsoSeverity == FormSeverity.ERROR -> CoralRed
+        liveState.torsoSeverity == FormSeverity.WARNING -> Amber
+        else -> Emerald
+    }
+    val armColor = when {
+        !liveState.isPostureReady -> Amber
+        liveState.armSeverity == FormSeverity.WARNING -> Amber
+        liveState.phase == "DOWN" -> Sky
+        else -> Emerald
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // Real Hardware Camera Preview
@@ -243,14 +308,13 @@ fun CameraWorkoutScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Pixel-accurate FILL_CENTER Pose Skeleton Overlay
+        // Sub-pixel FILL_CENTER Pro Skeleton Overlay
         if (showSkeleton && liveState.landmarks.size >= 29) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val lms = liveState.landmarks
                 val imgW = liveState.imageWidth.toFloat().coerceAtLeast(1f)
                 val imgH = liveState.imageHeight.toFloat().coerceAtLeast(1f)
 
-                // Match PreviewView.ScaleType.FILL_CENTER geometry exactly
                 val scale = max(size.width / imgW, size.height / imgH)
                 val offsetX = (size.width - imgW * scale) / 2f
                 val offsetY = (size.height - imgH * scale) / 2f
@@ -260,112 +324,164 @@ fun CameraWorkoutScreen(
                     y = p.y * imgH * scale + offsetY
                 )
 
-                val activeEdges = if (liveState.isFrontView) {
-                    LEFT_EDGES + RIGHT_EDGES + BRIDGE_EDGES
-                } else if (liveState.activeSideRight) {
-                    RIGHT_EDGES
-                } else {
-                    LEFT_EDGES
-                }
-                val backEdges = if (liveState.isFrontView) {
-                    emptyList()
-                } else if (liveState.activeSideRight) {
-                    LEFT_EDGES + BRIDGE_EDGES
-                } else {
-                    RIGHT_EDGES + BRIDGE_EDGES
-                }
-
-                // Draw back side subtly (side view only)
-                for ((a, b) in backEdges) {
-                    val pA = lms[a]
-                    val pB = lms[b]
-                    if (pA.visibility < 0.35f || pB.visibility < 0.35f) continue
-                    drawLine(
-                        color = formColor.copy(alpha = 0.35f),
-                        start = mapPoint(pA),
-                        end = mapPoint(pB),
-                        strokeWidth = 6f,
-                        cap = StrokeCap.Round
-                    )
-                }
-
-                // Draw active side with glow halo + crisp core
-                for ((a, b) in activeEdges) {
-                    val pA = lms[a]
-                    val pB = lms[b]
-                    if (pA.visibility < 0.35f || pB.visibility < 0.35f) continue
+                fun drawBone(aIdx: Int, bIdx: Int, color: Color, primary: Boolean) {
+                    val pA = lms[aIdx]
+                    val pB = lms[bIdx]
+                    if (pA.visibility < 0.30f || pB.visibility < 0.30f) return
                     val start = mapPoint(pA)
                     val end = mapPoint(pB)
-                    drawLine(
-                        color = formColor.copy(alpha = 0.30f),
-                        start = start,
-                        end = end,
-                        strokeWidth = 20f,
-                        cap = StrokeCap.Round
-                    )
-                    drawLine(
-                        color = formColor,
-                        start = start,
-                        end = end,
-                        strokeWidth = 10f,
-                        cap = StrokeCap.Round
-                    )
+                    if (primary) {
+                        drawLine(color.copy(alpha = 0.28f), start, end, strokeWidth = 22f, cap = StrokeCap.Round)
+                        drawLine(color, start, end, strokeWidth = 10f, cap = StrokeCap.Round)
+                    } else {
+                        drawLine(color.copy(alpha = 0.32f), start, end, strokeWidth = 6f, cap = StrokeCap.Round)
+                    }
                 }
 
-                // Active joints
-                val keyJoints = if (liveState.isFrontView) {
-                    listOf(11, 13, 15, 12, 14, 16, 23, 24)
-                } else if (liveState.activeSideRight) {
-                    listOf(8, 12, 14, 16, 24, 26, 28)
+                // Draw dashed ideal plank guide line when hips sag or pike in side view!
+                if (liveState.showIdealPlankLine) {
+                    val sIdx = if (liveState.activeSideRight) 12 else 11
+                    val kIdx = if (liveState.activeSideRight) 26 else 25
+                    val aIdx = if (liveState.activeSideRight) 28 else 27
+                    val lowerIdx = if (variation.thresholds.useKneeLine || lms[aIdx].visibility < 0.35f) kIdx else aIdx
+                    if (lms[sIdx].visibility >= 0.35f && lms[lowerIdx].visibility >= 0.35f) {
+                        drawLine(
+                            color = Emerald.copy(alpha = 0.85f),
+                            start = mapPoint(lms[sIdx]),
+                            end = mapPoint(lms[lowerIdx]),
+                            strokeWidth = 6f,
+                            cap = StrokeCap.Round,
+                            pathEffect = dashedEffect
+                        )
+                    }
+                }
+
+                if (liveState.isFrontView) {
+                    // Front/Diagonal View: draw BOTH arms & shoulders brightly!
+                    for ((a, b) in BRIDGE_EDGES) drawBone(a, b, torsoColor, primary = true)
+                    for ((a, b) in LEFT_TORSO_EDGES + RIGHT_TORSO_EDGES) drawBone(a, b, torsoColor, primary = false)
+                    for ((a, b) in LEFT_ARM_EDGES + RIGHT_ARM_EDGES) drawBone(a, b, armColor, primary = true)
                 } else {
-                    listOf(7, 11, 13, 15, 23, 25, 27)
+                    // Side Profile View: highlight active side torso & arm independently
+                    val backArm = if (liveState.activeSideRight) LEFT_ARM_EDGES else RIGHT_ARM_EDGES
+                    val backTorso = if (liveState.activeSideRight) LEFT_TORSO_EDGES else RIGHT_TORSO_EDGES
+                    val activeArm = if (liveState.activeSideRight) RIGHT_ARM_EDGES else LEFT_ARM_EDGES
+                    val activeTorso = if (liveState.activeSideRight) RIGHT_TORSO_EDGES else LEFT_TORSO_EDGES
+
+                    for ((a, b) in backArm + backTorso + BRIDGE_EDGES) drawBone(a, b, torsoColor, primary = false)
+                    for ((a, b) in activeTorso) drawBone(a, b, torsoColor, primary = true)
+                    for ((a, b) in activeArm) drawBone(a, b, armColor, primary = true)
                 }
-                for (idx in keyJoints) {
+
+                // Draw curved elbow flexion arc at active elbow(s)
+                fun drawElbowArc(sIdx: Int, eIdx: Int, wIdx: Int) {
+                    val pS = lms[sIdx]
+                    val pE = lms[eIdx]
+                    val pW = lms[wIdx]
+                    if (pS.visibility < 0.35f || pE.visibility < 0.35f || pW.visibility < 0.35f) return
+                    val oS = mapPoint(pS)
+                    val oE = mapPoint(pE)
+                    val oW = mapPoint(pW)
+                    val a1 = Math.toDegrees(atan2((oS.y - oE.y).toDouble(), (oS.x - oE.x).toDouble())).toFloat()
+                    val a2 = Math.toDegrees(atan2((oW.y - oE.y).toDouble(), (oW.x - oE.x).toDouble())).toFloat()
+                    var sweep = (a2 - a1) % 360f
+                    if (sweep > 180f) sweep -= 360f
+                    if (sweep < -180f) sweep += 360f
+                    val radius = 44f
+                    drawArc(
+                        color = armColor.copy(alpha = 0.25f),
+                        startAngle = a1,
+                        sweepAngle = sweep,
+                        useCenter = true,
+                        topLeft = Offset(oE.x - radius, oE.y - radius),
+                        size = androidx.compose.ui.geometry.Size(radius * 2f, radius * 2f)
+                    )
+                    drawArc(
+                        color = armColor,
+                        startAngle = a1,
+                        sweepAngle = sweep,
+                        useCenter = false,
+                        topLeft = Offset(oE.x - radius, oE.y - radius),
+                        size = androidx.compose.ui.geometry.Size(radius * 2f, radius * 2f),
+                        style = Stroke(width = 4f, cap = StrokeCap.Round)
+                    )
+                }
+
+                if (liveState.isFrontView) {
+                    drawElbowArc(11, 13, 15)
+                    drawElbowArc(12, 14, 16)
+                } else if (liveState.activeSideRight) {
+                    drawElbowArc(12, 14, 16)
+                } else {
+                    drawElbowArc(11, 13, 15)
+                }
+
+                // Subtle head ring around nose
+                val nose = lms[0]
+                if (nose.visibility >= 0.45f) {
+                    val headCenter = mapPoint(nose)
+                    drawCircle(
+                        color = torsoColor.copy(alpha = 0.55f),
+                        radius = 28f,
+                        center = headCenter,
+                        style = Stroke(width = 4f)
+                    )
+                }
+
+                // Joint nodes
+                val armJoints = if (liveState.isFrontView) {
+                    listOf(11, 13, 15, 12, 14, 16)
+                } else if (liveState.activeSideRight) {
+                    listOf(12, 14, 16)
+                } else {
+                    listOf(11, 13, 15)
+                }
+                val torsoJoints = if (liveState.isFrontView) {
+                    listOf(23, 24)
+                } else if (liveState.activeSideRight) {
+                    listOf(8, 24, 26, 28)
+                } else {
+                    listOf(7, 23, 25, 27)
+                }
+
+                fun drawJointNode(idx: Int, color: Color) {
                     val p = lms[idx]
-                    if (p.visibility < 0.35f) continue
+                    if (p.visibility < 0.32f) return
                     val center = mapPoint(p)
-                    drawCircle(color = formColor.copy(alpha = 0.35f), radius = 22f, center = center)
-                    drawCircle(color = formColor, radius = 14f, center = center)
-                    drawCircle(color = Color.White, radius = 8f, center = center)
+                    drawCircle(color.copy(alpha = 0.35f), radius = 21f, center = center)
+                    drawCircle(color, radius = 13f, center = center)
+                    drawCircle(Color.White, radius = 7.5f, center = center)
                 }
 
-                // Draw crisp angle pills right next to elbow & hip
-                val elbowIdx = if (liveState.activeSideRight) 14 else 13
-                val hipIdx = if (liveState.activeSideRight) 24 else 23
-                val badgeBgPaint = android.graphics.Paint().apply {
-                    color = android.graphics.Color.argb(190, 9, 13, 22)
-                    isAntiAlias = true
-                }
-                val badgeStrokePaint = android.graphics.Paint().apply {
-                    color = formColor.toArgb()
-                    style = android.graphics.Paint.Style.STROKE
-                    strokeWidth = 3f
-                    isAntiAlias = true
-                }
-                val badgeTextPaint = android.graphics.Paint().apply {
-                    color = android.graphics.Color.WHITE
-                    textSize = 32f
-                    isFakeBoldText = true
-                    isAntiAlias = true
-                }
+                torsoJoints.forEach { drawJointNode(it, torsoColor) }
+                armJoints.forEach { drawJointNode(it, armColor) }
 
-                fun drawJointLabel(idx: Int, text: String) {
+                // Crisp live angle pills next to real joints
+                fun drawJointLabel(idx: Int, text: String, borderColor: Color) {
                     val p = lms[idx]
                     if (p.visibility < 0.35f) return
                     val pos = mapPoint(p)
                     val tw = badgeTextPaint.measureText(text)
-                    val left = (pos.x + 22f).coerceIn(12f, size.width - tw - 44f)
-                    val top = (pos.y - 44f).coerceIn(120f, size.height - 260f)
-                    val rect = android.graphics.RectF(left, top, left + tw + 28f, top + 46f)
+                    val left = (pos.x + 20f).coerceIn(12f, size.width - tw - 44f)
+                    val top = (pos.y - 42f).coerceIn(120f, size.height - 270f)
+                    val rect = android.graphics.RectF(left, top, left + tw + 26f, top + 44f)
+                    badgeStrokePaint.color = borderColor.toArgb()
                     drawIntoCanvas { canvas ->
-                        canvas.nativeCanvas.drawRoundRect(rect, 14f, 14f, badgeBgPaint)
-                        canvas.nativeCanvas.drawRoundRect(rect, 14f, 14f, badgeStrokePaint)
-                        canvas.nativeCanvas.drawText(text, left + 14f, top + 33f, badgeTextPaint)
+                        canvas.nativeCanvas.drawRoundRect(rect, 13f, 13f, badgeBgPaint)
+                        canvas.nativeCanvas.drawRoundRect(rect, 13f, 13f, badgeStrokePaint)
+                        canvas.nativeCanvas.drawText(text, left + 13f, top + 31f, badgeTextPaint)
                     }
                 }
 
-                liveState.elbowAngle?.let { drawJointLabel(elbowIdx, "Dirsek ${it}°") }
-                liveState.bodyAngle?.let { drawJointLabel(hipIdx, "Bel ${it}°") }
+                if (liveState.isFrontView) {
+                    liveState.leftElbowAngle?.let { drawJointLabel(13, "Sol ${it}°", armColor) }
+                    liveState.rightElbowAngle?.let { drawJointLabel(14, "Sağ ${it}°", armColor) }
+                } else {
+                    val elbowIdx = if (liveState.activeSideRight) 14 else 13
+                    val hipIdx = if (liveState.activeSideRight) 24 else 23
+                    liveState.elbowAngle?.let { drawJointLabel(elbowIdx, "Dirsek ${it}°", armColor) }
+                    liveState.bodyAngle?.let { drawJointLabel(hipIdx, "Bel ${it}°", torsoColor) }
+                }
             }
         }
 
@@ -374,7 +490,7 @@ fun CameraWorkoutScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(
-                    Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.8f), Color.Transparent))
+                    Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.82f), Color.Transparent))
                 )
                 .statusBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -392,10 +508,11 @@ fun CameraWorkoutScreen(
                     Text(variation.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     val mins = elapsedSec / 60
                     val secs = elapsedSec % 60
+                    val fpsSuffix = if (liveState.fps > 0) "  •  ${liveState.fps} FPS" else ""
                     Text(
-                        text = "%02d:%02d  •  Form %%%d".format(mins, secs, liveState.currentScore),
+                        text = "%02d:%02d  •  Form %%%d%s".format(mins, secs, liveState.currentScore, fpsSuffix),
                         color = Emerald,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -433,7 +550,7 @@ fun CameraWorkoutScreen(
             }
         }
 
-        // Right-side Depth Gauge + Angle Readout + Phase Indicator
+        // Right-side Depth Gauge + Angle Readout + Mode/Phase Pills
         Column(
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -442,7 +559,7 @@ fun CameraWorkoutScreen(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color.Black.copy(alpha = 0.55f))
+                    .background(Color.Black.copy(alpha = 0.6f))
                     .padding(horizontal = 6.dp, vertical = 3.dp)
             ) {
                 Text(
@@ -458,9 +575,9 @@ fun CameraWorkoutScreen(
                 else -> "BEKLİYOR"
             }
             val phaseBg = when (liveState.phase) {
-                "UP" -> Emerald.copy(alpha = 0.25f)
-                "DOWN" -> Sky.copy(alpha = 0.30f)
-                else -> Amber.copy(alpha = 0.25f)
+                "UP" -> Emerald.copy(alpha = 0.28f)
+                "DOWN" -> Sky.copy(alpha = 0.35f)
+                else -> Amber.copy(alpha = 0.28f)
             }
             Box(
                 modifier = Modifier
@@ -494,13 +611,15 @@ fun CameraWorkoutScreen(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
             )
-            liveState.bodyAngle?.let { body ->
-                Text(
-                    text = "Bel ${body}°",
-                    color = if (body < variation.thresholds.minBodyAngle) CoralRed else Emerald,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+            if (!liveState.isFrontView) {
+                liveState.bodyAngle?.let { body ->
+                    Text(
+                        text = "Bel ${body}°",
+                        color = if (body < variation.thresholds.minBodyAngle) CoralRed else Emerald,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
 
@@ -518,13 +637,13 @@ fun CameraWorkoutScreen(
             }
         }
 
-        // Bottom HUD: Feedback Banner + Counter + Finish
+        // Bottom HUD: Feedback Banner + Target Bar + Counter + Finish
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .background(
-                    Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f)))
+                    Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.90f)))
                 )
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 16.dp),
@@ -554,7 +673,6 @@ fun CameraWorkoutScreen(
                 )
             }
 
-            // Target Goal Progress Bar
             if (targetReps != null && targetReps > 0) {
                 val pct = (liveState.reps.toFloat() / targetReps).coerceIn(0f, 1f)
                 Box(
